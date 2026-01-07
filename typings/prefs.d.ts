@@ -9,6 +9,9 @@ declare namespace _ZoteroTypes {
     PluginPrefsMap: {
       "enable": boolean;
       "input": string;
+      "aiEndpoint": string;
+      "aiApiKey": string;
+      "aiModel": string;
     };
   }
 }

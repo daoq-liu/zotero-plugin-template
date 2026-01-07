@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { createRoot, Root } from "react-dom/client";
 import { getLocaleID } from "../utils/locale";
+import { getPref, setPref } from "../utils/prefs";
 
 const roots = new WeakMap<HTMLDivElement, Root>();
 
@@ -55,17 +56,119 @@ const buttonStyle: React.CSSProperties = {
   fontSize: 12,
 };
 
+type StatusState = {
+  kind: "idle" | "saving" | "testing" | "success" | "error";
+  message: string;
+};
+
+const defaultEndpoint = "https://api.openai.com/v1";
+const defaultModel = "gpt-4o-mini";
+
+function normalizeEndpoint(endpoint: string) {
+  return endpoint.trim().replace(/\/+$/, "");
+}
+
+function buildChatCompletionsUrl(endpoint: string) {
+  const normalized = normalizeEndpoint(endpoint);
+  if (!normalized) {
+    return "";
+  }
+  if (normalized.endsWith("/chat/completions")) {
+    return normalized;
+  }
+  return `${normalized}/chat/completions`;
+}
+
+async function testChatCompletions(
+  endpoint: string,
+  apiKey: string,
+  model: string,
+) {
+  const url = buildChatCompletionsUrl(endpoint);
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "user", content: "ping" }],
+      max_tokens: 1,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "");
+    const detail = errorText ? `: ${errorText}` : "";
+    throw new Error(`${response.status} ${response.statusText}${detail}`);
+  }
+}
+
 function AiReaderPanel() {
-  const [endpoint, setEndpoint] = useState("https://api.openai.com/v1");
-  const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState("gpt-4o-mini");
+  const [endpoint, setEndpoint] = useState(
+    getPref("aiEndpoint") || defaultEndpoint,
+  );
+  const [apiKey, setApiKey] = useState(getPref("aiApiKey") || "");
+  const [model, setModel] = useState(getPref("aiModel") || defaultModel);
+  const [status, setStatus] = useState<StatusState>({
+    kind: "idle",
+    message: "尚未保存配置",
+  });
 
   const preview = useMemo(() => {
     if (!endpoint || !model) {
       return "请填写 API 地址与模型名称";
     }
-    return `POST ${endpoint.replace(/\/+$/, "")}/chat/completions`;
+    return `POST ${buildChatCompletionsUrl(endpoint)}`;
   }, [endpoint, model]);
+
+  const statusColor = useMemo(() => {
+    switch (status.kind) {
+      case "error":
+        return "#b42318";
+      case "success":
+        return "#027a48";
+      case "testing":
+      case "saving":
+        return "#344054";
+      default:
+        return "rgba(0, 0, 0, 0.65)";
+    }
+  }, [status.kind]);
+
+  const handleSave = () => {
+    const trimmedEndpoint = normalizeEndpoint(endpoint) || defaultEndpoint;
+    const trimmedModel = model.trim() || defaultModel;
+    setStatus({ kind: "saving", message: "正在保存配置..." });
+    setPref("aiEndpoint", trimmedEndpoint);
+    setPref("aiApiKey", apiKey.trim());
+    setPref("aiModel", trimmedModel);
+    setEndpoint(trimmedEndpoint);
+    setModel(trimmedModel);
+    setStatus({ kind: "success", message: "配置已保存" });
+  };
+
+  const handleTest = async () => {
+    const trimmedKey = apiKey.trim();
+    const trimmedEndpoint = normalizeEndpoint(endpoint) || defaultEndpoint;
+    const trimmedModel = model.trim() || defaultModel;
+
+    if (!trimmedKey) {
+      setStatus({ kind: "error", message: "请先填写 API Key" });
+      return;
+    }
+
+    setStatus({ kind: "testing", message: "正在测试连接..." });
+
+    try {
+      await testChatCompletions(trimmedEndpoint, trimmedKey, trimmedModel);
+      setStatus({ kind: "success", message: "连接成功" });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setStatus({ kind: "error", message: `连接失败：${message}` });
+    }
+  };
 
   return (
     <div style={containerStyle}>
@@ -76,7 +179,7 @@ function AiReaderPanel() {
           <input
             style={inputStyle}
             type="text"
-            placeholder="https://api.openai.com/v1"
+            placeholder={defaultEndpoint}
             value={endpoint}
             onChange={(event) => setEndpoint(event.target.value)}
           />
@@ -96,22 +199,22 @@ function AiReaderPanel() {
           <input
             style={inputStyle}
             type="text"
-            placeholder="gpt-4o-mini"
+            placeholder={defaultModel}
             value={model}
             onChange={(event) => setModel(event.target.value)}
           />
         </label>
         <div style={helpTextStyle}>预览：{preview}</div>
         <div style={buttonRowStyle}>
-          <button style={buttonStyle} type="button">
+          <button style={buttonStyle} type="button" onClick={handleTest}>
             测试连接
           </button>
-          <button style={buttonStyle} type="button">
+          <button style={buttonStyle} type="button" onClick={handleSave}>
             保存配置
           </button>
         </div>
-        <div style={helpTextStyle}>
-          当前仅为 UI 原型，后续会加入保存与调用模型逻辑。
+        <div style={{ ...helpTextStyle, color: statusColor }}>
+          {status.message}
         </div>
       </section>
       <section style={sectionStyle}>
