@@ -42,6 +42,17 @@ const inputStyle: React.CSSProperties = {
   background: "white",
 };
 
+const textAreaStyle: React.CSSProperties = {
+  width: "100%",
+  border: "1px solid rgba(0, 0, 0, 0.2)",
+  borderRadius: 6,
+  padding: "8px",
+  fontSize: 12,
+  minHeight: 70,
+  resize: "vertical",
+  background: "white",
+};
+
 const helpTextStyle: React.CSSProperties = {
   color: "rgba(0, 0, 0, 0.65)",
   fontSize: 11,
@@ -51,6 +62,7 @@ const buttonRowStyle: React.CSSProperties = {
   display: "flex",
   gap: 8,
   justifyContent: "flex-end",
+  flexWrap: "wrap",
 };
 
 const buttonStyle: React.CSSProperties = {
@@ -66,7 +78,7 @@ const monoBlockStyle: React.CSSProperties = {
   border: "1px dashed rgba(0, 0, 0, 0.2)",
   borderRadius: 8,
   padding: 10,
-  minHeight: 70,
+  minHeight: 60,
   whiteSpace: "pre-wrap",
   background: "rgba(255, 255, 255, 0.6)",
 };
@@ -76,14 +88,25 @@ type StatusState = {
   message: string;
 };
 
+type ChatStatusState = {
+  kind: "idle" | "sending" | "error";
+  message: string;
+};
+
 type ItemSummary = {
   title: string;
   abstractNote: string;
   keywords: string;
 };
 
+type ChatMessage = {
+  role: "system" | "user" | "assistant";
+  content: string;
+};
+
 const defaultEndpoint = "https://api.openai.com/v1";
 const defaultModel = "gpt-4o-mini";
+const fulltextLimit = 4000;
 
 function normalizeEndpoint(endpoint: string) {
   return endpoint.trim().replace(/\/+$/, "");
@@ -126,6 +149,41 @@ async function testChatCompletions(
   }
 }
 
+async function requestChatCompletion(
+  endpoint: string,
+  apiKey: string,
+  model: string,
+  messages: ChatMessage[],
+) {
+  const url = buildChatCompletionsUrl(endpoint);
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "");
+    const detail = errorText ? `: ${errorText}` : "";
+    throw new Error(`${response.status} ${response.statusText}${detail}`);
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = data.choices?.[0]?.message?.content?.trim();
+  if (!content) {
+    throw new Error("空响应");
+  }
+  return content;
+}
+
 function updateSelection(text: string) {
   latestSelection = text;
   for (const listener of selectionListeners) {
@@ -155,6 +213,16 @@ function ensureSelectionHandler() {
   );
 }
 
+function getSourceItem(item?: Zotero.Item | null) {
+  if (!item) {
+    return null;
+  }
+  if (item.isAttachment() && item.parentItemID) {
+    return Zotero.Items.get(item.parentItemID) as Zotero.Item | null;
+  }
+  return item;
+}
+
 function getItemSummary(item?: Zotero.Item | null): ItemSummary {
   if (!item) {
     return {
@@ -177,6 +245,47 @@ function getItemSummary(item?: Zotero.Item | null): ItemSummary {
   };
 }
 
+async function getFulltextSnippet(item?: Zotero.Item | null) {
+  if (!item) {
+    return "";
+  }
+  if (!Zotero.Fulltext.canIndex(item)) {
+    return "";
+  }
+  const cacheFile = Zotero.Fulltext.getItemCacheFile(item);
+  if (!cacheFile || !cacheFile.exists()) {
+    return "";
+  }
+  const content = await Zotero.File.getContentsAsync(
+    cacheFile,
+    "utf-8",
+    fulltextLimit,
+  );
+  if (typeof content !== "string") {
+    return "";
+  }
+  return content.trim();
+}
+
+function formatContext(
+  summary: ItemSummary,
+  selectionText: string,
+  fulltextText: string,
+) {
+  const parts = [
+    `标题：${summary.title || "(无)"}`,
+    `摘要：${summary.abstractNote || "(无)"}`,
+    `关键词：${summary.keywords || "(无)"}`,
+  ];
+  if (selectionText) {
+    parts.push(`当前选中文本：\n${selectionText}`);
+  }
+  if (fulltextText) {
+    parts.push(`全文节选（前${fulltextLimit}字）：\n${fulltextText}`);
+  }
+  return parts.join("\n\n");
+}
+
 function AiReaderPanel({ item }: { item?: Zotero.Item | null }) {
   const [endpoint, setEndpoint] = useState(
     getPref("aiEndpoint") || defaultEndpoint,
@@ -187,9 +296,19 @@ function AiReaderPanel({ item }: { item?: Zotero.Item | null }) {
     kind: "idle",
     message: "尚未保存配置",
   });
+  const [chatStatus, setChatStatus] = useState<ChatStatusState>({
+    kind: "idle",
+    message: "",
+  });
   const [selectionText, setSelectionText] = useState("");
+  const [includeFulltext, setIncludeFulltext] = useState(false);
+  const [fulltextStatus, setFulltextStatus] = useState("未加载全文");
+  const [fulltextText, setFulltextText] = useState("");
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [userInput, setUserInput] = useState("");
 
-  const summary = useMemo(() => getItemSummary(item), [item]);
+  const sourceItem = useMemo(() => getSourceItem(item), [item]);
+  const summary = useMemo(() => getItemSummary(sourceItem), [sourceItem]);
 
   const preview = useMemo(() => {
     if (!endpoint || !model) {
@@ -250,6 +369,74 @@ function AiReaderPanel({ item }: { item?: Zotero.Item | null }) {
     }
   };
 
+  const handleLoadFulltext = async () => {
+    setFulltextStatus("正在读取全文缓存...");
+    try {
+      const text = await getFulltextSnippet(item || null);
+      if (!text) {
+        setFulltextText("");
+        setFulltextStatus("未找到全文缓存，可能需要先索引");
+        return;
+      }
+      setFulltextText(text);
+      setFulltextStatus(`已加载全文节选（前${fulltextLimit}字）`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setFulltextText("");
+      setFulltextStatus(`读取失败：${message}`);
+    }
+  };
+
+  const handleSend = async () => {
+    const trimmedInput = userInput.trim();
+    if (!trimmedInput) {
+      return;
+    }
+    const trimmedKey = apiKey.trim();
+    const trimmedEndpoint = normalizeEndpoint(endpoint) || defaultEndpoint;
+    const trimmedModel = model.trim() || defaultModel;
+
+    if (!trimmedKey) {
+      setChatStatus({ kind: "error", message: "请先填写 API Key" });
+      return;
+    }
+
+    const contextText = formatContext(
+      summary,
+      selectionText,
+      includeFulltext ? fulltextText : "",
+    );
+    const systemMessage: ChatMessage = {
+      role: "system",
+      content:
+        "你是文献阅读助手，请结合给定上下文回答用户问题。\n\n" +
+        contextText,
+    };
+
+    const userMessage: ChatMessage = { role: "user", content: trimmedInput };
+
+    setChatMessages((prev) => [...prev, userMessage]);
+    setUserInput("");
+    setChatStatus({ kind: "sending", message: "正在生成回复..." });
+
+    try {
+      const assistantReply = await requestChatCompletion(
+        trimmedEndpoint,
+        trimmedKey,
+        trimmedModel,
+        [systemMessage, ...chatMessages, userMessage],
+      );
+      setChatMessages((prev) => [
+        ...prev,
+        { role: "assistant", content: assistantReply },
+      ]);
+      setChatStatus({ kind: "idle", message: "" });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setChatStatus({ kind: "error", message: `请求失败：${message}` });
+    }
+  };
+
   return (
     <div style={containerStyle}>
       <section style={sectionStyle}>
@@ -271,6 +458,23 @@ function AiReaderPanel({ item }: { item?: Zotero.Item | null }) {
         <div style={labelStyle}>当前选中文本</div>
         <div style={monoBlockStyle}>
           {selectionText || "在阅读器中选中文本后会显示在这里。"}
+        </div>
+      </section>
+      <section style={sectionStyle}>
+        <div style={labelStyle}>全文读取（可选）</div>
+        <div style={helpTextStyle}>{fulltextStatus}</div>
+        <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <input
+            type="checkbox"
+            checked={includeFulltext}
+            onChange={(event) => setIncludeFulltext(event.target.checked)}
+          />
+          启用全文节选作为上下文
+        </label>
+        <div style={buttonRowStyle}>
+          <button style={buttonStyle} type="button" onClick={handleLoadFulltext}>
+            读取全文缓存
+          </button>
         </div>
       </section>
       <section style={sectionStyle}>
@@ -319,11 +523,31 @@ function AiReaderPanel({ item }: { item?: Zotero.Item | null }) {
         </div>
       </section>
       <section style={sectionStyle}>
-        <div style={labelStyle}>阅读助手</div>
-        <div style={helpTextStyle}>
-          这里将显示摘要、选中文本或截图后的 AI 反馈区域。
+        <div style={labelStyle}>AI 对话</div>
+        <div style={monoBlockStyle}>
+          {chatMessages.length === 0
+            ? "还没有对话内容。"
+            : chatMessages.map((message, index) => (
+                <div key={`${message.role}-${index}`}>
+                  <strong>{message.role === "user" ? "你" : "AI"}：</strong>
+                  {message.content}
+                </div>
+              ))}
         </div>
-        <div style={monoBlockStyle}>准备就绪，等待输入。</div>
+        <textarea
+          style={textAreaStyle}
+          placeholder="输入你要问的问题..."
+          value={userInput}
+          onChange={(event) => setUserInput(event.target.value)}
+        />
+        <div style={buttonRowStyle}>
+          <button style={buttonStyle} type="button" onClick={handleSend}>
+            发送
+          </button>
+        </div>
+        {chatStatus.message ? (
+          <div style={helpTextStyle}>{chatStatus.message}</div>
+        ) : null}
       </section>
     </div>
   );
