@@ -1,9 +1,15 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { createRoot, Root } from "react-dom/client";
 import { getLocaleID } from "../utils/locale";
 import { getPref, setPref } from "../utils/prefs";
 
 const roots = new WeakMap<HTMLDivElement, Root>();
+const selectionListeners = new Set<(text: string) => void>();
+let latestSelection = "";
+let selectionHandlerRegistered = false;
+let selectionHandler:
+  | _ZoteroTypes.Reader.EventHandler<"renderTextSelectionPopup">
+  | null = null;
 
 const containerStyle: React.CSSProperties = {
   display: "flex",
@@ -56,9 +62,24 @@ const buttonStyle: React.CSSProperties = {
   fontSize: 12,
 };
 
+const monoBlockStyle: React.CSSProperties = {
+  border: "1px dashed rgba(0, 0, 0, 0.2)",
+  borderRadius: 8,
+  padding: 10,
+  minHeight: 70,
+  whiteSpace: "pre-wrap",
+  background: "rgba(255, 255, 255, 0.6)",
+};
+
 type StatusState = {
   kind: "idle" | "saving" | "testing" | "success" | "error";
   message: string;
+};
+
+type ItemSummary = {
+  title: string;
+  abstractNote: string;
+  keywords: string;
 };
 
 const defaultEndpoint = "https://api.openai.com/v1";
@@ -105,7 +126,58 @@ async function testChatCompletions(
   }
 }
 
-function AiReaderPanel() {
+function updateSelection(text: string) {
+  latestSelection = text;
+  for (const listener of selectionListeners) {
+    listener(text);
+  }
+}
+
+function subscribeSelection(listener: (text: string) => void) {
+  selectionListeners.add(listener);
+  listener(latestSelection);
+  return () => selectionListeners.delete(listener);
+}
+
+function ensureSelectionHandler() {
+  if (selectionHandlerRegistered) {
+    return;
+  }
+  selectionHandlerRegistered = true;
+  selectionHandler = (event) => {
+    const text = event.params.annotation?.text?.trim() || "";
+    updateSelection(text);
+  };
+  Zotero.Reader.registerEventListener(
+    "renderTextSelectionPopup",
+    selectionHandler,
+    addon.data.config.addonID,
+  );
+}
+
+function getItemSummary(item?: Zotero.Item | null): ItemSummary {
+  if (!item) {
+    return {
+      title: "",
+      abstractNote: "",
+      keywords: "",
+    };
+  }
+  const title = item.getField("title") || "";
+  const abstractNote = item.getField("abstractNote") || "";
+  const tags = item
+    .getTags()
+    .map((tag) => tag.tag)
+    .filter(Boolean)
+    .join("; ");
+  return {
+    title,
+    abstractNote,
+    keywords: tags,
+  };
+}
+
+function AiReaderPanel({ item }: { item?: Zotero.Item | null }) {
   const [endpoint, setEndpoint] = useState(
     getPref("aiEndpoint") || defaultEndpoint,
   );
@@ -115,6 +187,9 @@ function AiReaderPanel() {
     kind: "idle",
     message: "尚未保存配置",
   });
+  const [selectionText, setSelectionText] = useState("");
+
+  const summary = useMemo(() => getItemSummary(item), [item]);
 
   const preview = useMemo(() => {
     if (!endpoint || !model) {
@@ -136,6 +211,11 @@ function AiReaderPanel() {
         return "rgba(0, 0, 0, 0.65)";
     }
   }, [status.kind]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeSelection(setSelectionText);
+    return () => unsubscribe();
+  }, []);
 
   const handleSave = () => {
     const trimmedEndpoint = normalizeEndpoint(endpoint) || defaultEndpoint;
@@ -172,6 +252,27 @@ function AiReaderPanel() {
 
   return (
     <div style={containerStyle}>
+      <section style={sectionStyle}>
+        <div style={labelStyle}>文献信息</div>
+        <div>
+          <div style={helpTextStyle}>标题</div>
+          <div style={monoBlockStyle}>{summary.title || "暂无标题"}</div>
+        </div>
+        <div>
+          <div style={helpTextStyle}>摘要</div>
+          <div style={monoBlockStyle}>{summary.abstractNote || "暂无摘要"}</div>
+        </div>
+        <div>
+          <div style={helpTextStyle}>关键词</div>
+          <div style={monoBlockStyle}>{summary.keywords || "暂无关键词"}</div>
+        </div>
+      </section>
+      <section style={sectionStyle}>
+        <div style={labelStyle}>当前选中文本</div>
+        <div style={monoBlockStyle}>
+          {selectionText || "在阅读器中选中文本后会显示在这里。"}
+        </div>
+      </section>
       <section style={sectionStyle}>
         <div style={labelStyle}>OpenAI 兼容 API 设置</div>
         <label>
@@ -222,23 +323,14 @@ function AiReaderPanel() {
         <div style={helpTextStyle}>
           这里将显示摘要、选中文本或截图后的 AI 反馈区域。
         </div>
-        <div
-          style={{
-            border: "1px dashed rgba(0, 0, 0, 0.2)",
-            borderRadius: 8,
-            padding: 10,
-            minHeight: 80,
-            background: "rgba(255, 255, 255, 0.6)",
-          }}
-        >
-          准备就绪，等待输入。
-        </div>
+        <div style={monoBlockStyle}>准备就绪，等待输入。</div>
       </section>
     </div>
   );
 }
 
 export function registerAiReaderPanel() {
+  ensureSelectionHandler();
   Zotero.ItemPaneManager.registerSection({
     paneID: "ai-assistant",
     pluginID: addon.data.config.addonID,
@@ -252,7 +344,7 @@ export function registerAiReaderPanel() {
     },
     bodyXHTML:
       '<html:div id="ai-assistant-root" style="width: 100%;"></html:div>',
-    onRender: ({ body, setEnabled, tabType }) => {
+    onRender: ({ body, setEnabled, tabType, item }) => {
       setEnabled(tabType === "reader");
       const container = body.querySelector(
         "#ai-assistant-root",
@@ -265,7 +357,7 @@ export function registerAiReaderPanel() {
         root = createRoot(container);
         roots.set(container, root);
       }
-      root.render(<AiReaderPanel />);
+      root.render(<AiReaderPanel item={item} />);
     },
     onDestroy: ({ body }) => {
       const container = body.querySelector(
