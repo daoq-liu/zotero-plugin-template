@@ -9,3 +9,7 @@ item-section-example2-sidenav-tooltip =
 item-section-example2-button-tooltip =
     .tooltiptext = 移除此面板
 item-info-row-example-label = 示例行
+item-section-ai-assistant-head-text =
+    .label = AI 阅读助手
+item-section-ai-assistant-sidenav-tooltip =
+    .tooltiptext = 打开 AI 阅读助手面板
